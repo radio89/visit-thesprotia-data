@@ -1,0 +1,75 @@
+name: Visit Thesprotia
+on:
+  push:
+    paths: ['.github/workflows/refresh.yml']
+  workflow_dispatch:
+  schedule:
+    - cron: '17 1,5,9,13,17,21,22 * * *'
+permissions:
+  contents: write
+concurrency: visit-refresh
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          node <<'NODE'
+          const fs=require('node:fs');
+          'use strict';
+          const ports=['igoumenitsa-corfu','corfu-igoumenitsa','igoumenitsa-paxos','paxos-igoumenitsa'];
+          const urls53=[...ports.map(x=>'https://kerkyralines.com/en/route/'+x+'/'),...[1,2,4,6].map(x=>'https://www.fuelprices.gr/price_stats_ng.view?prodclass='+x),'https://www.kerkyraseaways.gr/el/itineraries'];
+          function time53(d=new Date()){
+           const a=Object.fromEntries(new Intl.DateTimeFormat('en-GB',{timeZone:'Europe/Athens',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).formatToParts(d).map(x=>[x.type,x.value]));
+           return a.year+'-'+a.month+'-'+a.day+'T'+a.hour+':'+a.minute
+          }
+          const plain53=s=>s.replace(/<[^>]*>/g,' ').replace(/&nbsp;|&#160;|&#xA0;/gi,' ').replace(/\s+/g,' ').trim();
+          const rows53=s=>Array.from(s.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi),r=>Array.from(r[1].matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi),c=>plain53(c[1])));
+          function parse53(i,s,now){
+           if(i<4){
+           const a=rows53(s).filter(a=>a.length===2&&/^(?:[01]?\d|2[0-3]):[0-5]\d$/.test(a[1])&&/^[\p{L}\d .&’'\-]{2,65}$/u.test(a[0])).map(([n,t])=>[t.padStart(5,'0'),n]);
+           if(a.length>0&&a.length<76&&new Set(a.map(x=>x[0])).size===a.length)return a
+           }else if(i<8){
+           const row=rows53(s).find(r=>r.length===5&&r[0].includes('ΘΕΣΠΡΩΤΙΑΣ'));
+           const stamp=plain53(s).match(/Στατιστικά τιμών ανά νομό\s*-\s*[^,]+,\s*(\d{2})\/(\d{2}),\s*(\d{2}:\d{2})/i);
+           if(!stamp||stamp[1]!==now.slice(8,10)||stamp[2]!==now.slice(5,7))throw Error('Old report');
+           if(row){const [n,l,m,h]=row.slice(1).map(x=>Number(x.replace(',','.')));if(Number.isInteger(n)&&n>0&&l>0&&l<=m&&m<=h&&h<10)return [n,l,m,h]}
+           }else{
+           const tables=Array.from(s.matchAll(/<table\b[^>]*>[\s\S]*?<\/table>/gi),r=>rows53(r[0]));
+           const t=plain53(s);
+           if(!t.includes('01/11/2026')||!t.includes('31/03/2027')||!t.includes('Τρίτη έως και Σάββατο')||!t.includes('κάθε Τετάρτη')||!t.includes('Πέμπτη και Σάββατο'))throw Error('Review seasonal schedule');
+           const expected=[['** (εκτός Κυ)',''],['','(εκτός Κυ)'],['','(εκτός Κυ)'],['',''],['',''],['','* (εκτός Δε)'],['(εκτός Τρ)','(εκτός Τρ)'],['(κάθε Κυ)',''],['','']];
+           if(tables.length!==2||tables[0].length!==10||tables[1].length!==2||!tables[0][0][0].includes('ΗΓΟΥΜΕΝΙΤΣΑ')||!tables[0][0][1].includes('ΚΕΡΚΥΡΑ')||!tables[1][0][1].includes('ΠΑΞΟΥΣ'))throw Error('Review ferry table');
+           return tables.flatMap((rows,b)=>[0,1].map(col=>rows.slice(1).map((r,j)=>{
+            let m=r[col].match(/^([01]?\d|2[0-3]):([0-5]\d)\s*(.*)$/);
+            if(!m||m[3]!== (b?'':expected[j][col]))throw Error('Review restrictions');
+            return m[1].padStart(2,'0')+':'+m[2]
+           })))
+           }
+           throw Error('Unexpected public table '+i)
+          }
+          async function request53(u,i){
+           const res=await fetch(u,{credentials:'omit',cache:'no-store',signal:AbortSignal.timeout(45000)});
+           if(!res.ok)throw Error('HTTP '+res.status);
+           let b=await res.arrayBuffer();if(b.byteLength>1800000)throw Error('size');
+           let text=new TextDecoder().decode(b);if(i>=4&&i<8&&!text.includes('ΘΕΣΠΡΩΤΙΑΣ'))text=new TextDecoder('windows-1253').decode(b);return text
+          }
+          async function refresh53(old={},read=request53){
+           const rows=Array.from({length:9},(_,i)=>old.rows?.[i]||null),errors=[];
+           for(let a=0;a<9;a+=3)await Promise.all(urls53.slice(a,a+3).map(async(u,k)=>{let i=a+k;try{let start=time53(),s=await read(u,i),at=time53();if(start.slice(0,10)!==at.slice(0,10))throw Error('midnight');rows[i]={at,value:parse53(i,s,at)}}catch(e){errors.push(i);console.warn('Source',i,e.message)}}));
+           return {version:53,checked:time53(),rows,errors}
+          }
+          if(typeof module!=='undefined')module.exports={refresh53,urls53,parse53,time53};
+          (async()=>{let file=__dirname+'/visit-data.json',old=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):{};
+          let data=await refresh53(old);console.log(data.checked,'updated:',9-data.errors.length,'errors:',data.errors);
+          if(data.errors.length===9)throw Error('No updates');
+          fs.writeFileSync(file+'.tmp',JSON.stringify(data));fs.renameSync(file+'.tmp',file);
+          })()
+          NODE
+      - run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add visit-data.json
+          git diff --cached --quiet || (git commit -m "Update public travel data" && git push)
+      - run: node -e "if(require('./visit-data.json').errors.length) process.exit(1)"
